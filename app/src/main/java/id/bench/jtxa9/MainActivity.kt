@@ -6,17 +6,18 @@ import android.content.*
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Bundle
+import android.content.Intent
+import android.net.Uri
+import android.graphics.pdf.PdfDocument
+import android.graphics.Paint
+import android.graphics.Color
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.view.ViewGroup
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.View
-import android.graphics.Canvas
-import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.RectF
-import android.content.Intent
-import java.text.SimpleDateFormat
-import java.util.Date
 import android.widget.*
 import com.hoho.android.usbserial.driver.Ch34xSerialDriver
 import com.hoho.android.usbserial.driver.UsbSerialPort
@@ -60,25 +61,6 @@ class MainActivity : Activity() {
     private lateinit var persistSettingsButton: Button
     private lateinit var modeButtons: List<Button>
 
-
-    private lateinit var waveform: WaveformView
-    private lateinit var gauge: GaugeView
-    private lateinit var stats: TextView
-    private lateinit var pauseGraphButton: Button
-    private var graphPaused = false
-    private val samples = ArrayDeque<Sample>()
-    private var sampleCounter = 0L
-    private var latestVoltage = 0.0
-    private var latestCurrent = 0.0
-    private var latestPower = 0.0
-    private var latestCapacity = 0.0
-    private var latestEnergy = 0.0
-    private var minVoltage = Double.POSITIVE_INFINITY
-    private var maxVoltage = Double.NEGATIVE_INFINITY
-    private var minCurrent = Double.POSITIVE_INFINITY
-    private var maxCurrent = Double.NEGATIVE_INFINITY
-    private data class Sample(val t: Long, val v: Double, val a: Double, val w: Double)
-
     private val modeLabels = listOf("VI", "POWER", "VOLT", "DIODE")
     private val modeCommands = mapOf("VI" to "setC\r\n", "POWER" to "setB\r\n", "VOLT" to "setV\r\n", "DIODE" to "setD\r\n")
     private val modePrefixes = mapOf("VI" to "qc", "POWER" to "db", "VOLT" to "dv", "DIODE" to "zd")
@@ -98,6 +80,20 @@ class MainActivity : Activity() {
     private var settingsSavePending = false
     private var settingsSaveTimeout: Runnable? = null
 
+    // Local analysis features: no undocumented commands are sent to the meter.
+    private lateinit var waveform: WaveformView
+    private lateinit var featureStatus: TextView
+    private lateinit var schematicView: SchematicView
+    private val faultDetector = FaultDetector()
+    private val captured = ArrayDeque<MeasurementSample>()
+    private var baseline: MeasurementSample? = null
+    private var latestSample: MeasurementSample? = null
+    private var samplePaused = false
+    private var lastFaults = emptyList<String>()
+    private val CREATE_CSV = 7101
+    private val CREATE_PDF = 7102
+    private val PICK_SCHEMATIC = 7103
+
     private val permissionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == ACTION_USB_PERMISSION) {
@@ -116,6 +112,11 @@ class MainActivity : Activity() {
         usbManager = getSystemService(USB_SERVICE) as UsbManager
         registerReceiver(permissionReceiver, IntentFilter(ACTION_USB_PERMISSION))
         buildUi()
+        getSharedPreferences("jtx_features", MODE_PRIVATE).let { prefs ->
+            faultDetector.limits.maxCurrent = prefs.getString("maxA", "5.0")?.toDoubleOrNull() ?: 5.0
+            faultDetector.limits.minVoltage = prefs.getString("minV", "3.0")?.toDoubleOrNull() ?: 3.0
+            faultDetector.limits.maxVoltage = prefs.getString("maxV", "24.0")?.toDoubleOrNull() ?: 24.0
+        }
         setStatus("Belum terhubung — sambungkan JTX A9 melalui OTG")
     }
 
@@ -167,40 +168,6 @@ class MainActivity : Activity() {
         energy = tile("ENERGY", "— mWh")
         elapsed = tile("TIME", "—")
         root.addView(grid)
-
-        gauge = GaugeView(this)
-        root.addView(gauge, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(170)
-        ))
-        root.addView(label("LIVE WAVEFORM  •  V / A / W TREND", 13f, 0xFF93C5FD.toInt(), true))
-        waveform = WaveformView(this)
-        root.addView(waveform, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(210)
-        ))
-        stats = label("MIN/MAX  V: — / —    A: — / —", 11f, 0xFFCBD5E1.toInt())
-        root.addView(stats)
-        val graphRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-        pauseGraphButton = Button(this).apply {
-            text = "Pause grafik"
-            setOnClickListener {
-                graphPaused = !graphPaused
-                text = if (graphPaused) "Resume grafik" else "Pause grafik"
-                setStatus(if (graphPaused) "Grafik dijeda; pembacaan tetap berjalan" else "Grafik dilanjutkan")
-            }
-        }
-        graphRow.addView(pauseGraphButton)
-        graphRow.addView(Button(this).apply {
-            text = "Clear grafik"
-            setOnClickListener { clearHistory() }
-        })
-        graphRow.addView(Button(this).apply {
-            text = "Ekspor CSV"
-            setOnClickListener { exportCsv() }
-        })
-        root.addView(graphRow)
 
         val connectionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -293,63 +260,57 @@ class MainActivity : Activity() {
         controlLog = label("TX: belum ada perintah", 11f, 0xFF93C5FD.toInt())
         root.addView(controlLog)
 
-        root.addView(label("115200 baud • 8-N-1 • mode berubah setelah data konfirmasi diterima", 10f, 0xFF6B7280.toInt()))
+        root.addView(label("ANALISIS & DIAGNOSIS", 14f, 0xFF93C5FD.toInt(), true))
+        waveform = WaveformView(this).apply { layoutParams = LinearLayout.LayoutParams(-1, 260) }
+        root.addView(waveform)
+        val graphRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
+        graphRow.addView(Button(this@MainActivity).apply { text = "Pause / Resume"; setOnClickListener {
+            samplePaused = !samplePaused; waveform.paused = samplePaused
+            featureStatus.text = if (samplePaused) "Perekaman dijeda" else "Perekaman aktif"
+        } })
+        graphRow.addView(Button(this@MainActivity).apply { text = "Clear Grafik"; setOnClickListener { waveform.clear(); captured.clear(); featureStatus.text = "Grafik dan buffer dikosongkan" } })
+        graphRow.addView(Button(this@MainActivity).apply { text = "Baseline"; setOnClickListener {
+            baseline = latestSample
+            featureStatus.text = baseline?.let { "Baseline tersimpan: ${fmt(it.voltage, " V")} / ${fmt(it.current, " A")}" } ?: "Belum ada data valid"
+        } })
+        root.addView(graphRow)
+        root.addView(Button(this).apply { text = "Bandingkan dengan Baseline"; setOnClickListener { showComparison() } })
+        featureStatus = label("Fault detection: menunggu data • batas awal dapat diubah", 12f, 0xFFFBBF24.toInt())
+        featureStatus.gravity = Gravity.START
+        root.addView(featureStatus)
+        val limitsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        fun limitInput(hintText: String, initial: String): EditText = EditText(this).apply {
+            hint = hintText; setSingleLine(true); setText(initial); inputType = android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL
+            setTextColor(Color.WHITE); setHintTextColor(0xFF9CA3AF.toInt()); setBackgroundColor(0xFF263449.toInt())
+        }
+        val maxCurrentInput = limitInput("Max A", "5.0")
+        val minVoltageInput = limitInput("Min V", "3.0")
+        val maxVoltageInput = limitInput("Max V", "24.0")
+        limitsRow.addView(maxCurrentInput, LinearLayout.LayoutParams(0, 48, 1f)); limitsRow.addView(minVoltageInput, LinearLayout.LayoutParams(0, 48, 1f)); limitsRow.addView(maxVoltageInput, LinearLayout.LayoutParams(0, 48, 1f))
+        root.addView(limitsRow)
+        root.addView(Button(this).apply { text = "Terapkan Batas Alarm"; setOnClickListener {
+            val a = maxCurrentInput.text.toString().toDoubleOrNull(); val lo = minVoltageInput.text.toString().toDoubleOrNull(); val hi = maxVoltageInput.text.toString().toDoubleOrNull()
+            if (a == null || lo == null || hi == null || a <= 0 || lo < 0 || hi <= lo) featureStatus.text = "Nilai batas tidak valid"
+            else { faultDetector.limits.maxCurrent = a; faultDetector.limits.minVoltage = lo; faultDetector.limits.maxVoltage = hi; getSharedPreferences("jtx_features", MODE_PRIVATE).edit().putString("maxA", "$a").putString("minV", "$lo").putString("maxV", "$hi").apply(); featureStatus.text = "Batas alarm tersimpan: ${a} A, ${lo}–${hi} V" }
+        } })
+        root.addView(label("SKEMATIK OVERLAY • ketuk gambar untuk menandai titik ukur", 13f, 0xFF93C5FD.toInt(), true))
+        schematicView = SchematicView(this).apply { layoutParams = LinearLayout.LayoutParams(-1, 360); onPinAdded = { n -> featureStatus.text = "Penanda skematik: titik $n ditambahkan" } }
+        root.addView(schematicView)
+        root.addView(Button(this).apply { text = "Buka Gambar Skematik"; setOnClickListener {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "image/*" }
+            startActivityForResult(intent, PICK_SCHEMATIC)
+        } })
+        val reportRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        reportRow.addView(Button(this@MainActivity).apply { text = "Ekspor CSV"; setOnClickListener { startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "text/csv"; putExtra(Intent.EXTRA_TITLE, "JTX-A9-measurement.csv") }, CREATE_CSV) } }, LinearLayout.LayoutParams(0, -2, 1f))
+        reportRow.addView(Button(this@MainActivity).apply { text = "Laporan PDF"; setOnClickListener { startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type = "application/pdf"; putExtra(Intent.EXTRA_TITLE, "JTX-A9-report.pdf") }, CREATE_PDF) } }, LinearLayout.LayoutParams(0, -2, 1f))
+        root.addView(reportRow)
+        root.addView(label("115200 baud • 8-N-1 • kontrol perangkat tetap memakai protokol yang sudah terkonfirmasi", 10f, 0xFF6B7280.toInt()))
 
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             addView(root)
         }
         setContentView(scroll)
-    }
-
-
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
-
-    private fun recordSample(v: Double, a: Double, w: Double) {
-        latestVoltage = v; latestCurrent = a; latestPower = w
-        minVoltage = minOf(minVoltage, v); maxVoltage = maxOf(maxVoltage, v)
-        minCurrent = minOf(minCurrent, a); maxCurrent = maxOf(maxCurrent, a)
-        if (!graphPaused) {
-            samples.addLast(Sample(System.currentTimeMillis(), v, a, w))
-            while (samples.size > 600) samples.removeFirst()
-            waveform.setPoints(samples.map { Triple(it.v, it.a, it.w) })
-        }
-        gauge.setReading(v, a)
-        stats.text = String.format(Locale.US,
-            "MIN/MAX  V: %.3f / %.3f V    A: %.3f / %.3f A",
-            if (minVoltage.isFinite()) minVoltage else 0.0,
-            if (maxVoltage.isFinite()) maxVoltage else 0.0,
-            if (minCurrent.isFinite()) minCurrent else 0.0,
-            if (maxCurrent.isFinite()) maxCurrent else 0.0)
-    }
-
-    private fun clearHistory() {
-        samples.clear()
-        minVoltage = Double.POSITIVE_INFINITY; maxVoltage = Double.NEGATIVE_INFINITY
-        minCurrent = Double.POSITIVE_INFINITY; maxCurrent = Double.NEGATIVE_INFINITY
-        waveform.setPoints(emptyList())
-        stats.text = "MIN/MAX  V: — / —    A: — / —"
-        setStatus("Riwayat grafik dibersihkan")
-    }
-
-    private fun exportCsv() {
-        if (samples.isEmpty()) {
-            setStatus("Belum ada sampel untuk diekspor")
-            return
-        }
-        val csv = buildString {
-            append("timestamp,voltage_V,current_A,power_W\n")
-            samples.forEach {
-                append("${SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date(it.t))},")
-                append(String.format(Locale.US, "%.6f,%.6f,%.6f\n", it.v, it.a, it.w))
-            }
-        }
-        val send = Intent(Intent.ACTION_SEND).apply {
-            type = "text/csv"
-            putExtra(Intent.EXTRA_SUBJECT, "JTX A9 measurement")
-            putExtra(Intent.EXTRA_TEXT, csv)
-        }
-        startActivity(Intent.createChooser(send, "Bagikan data CSV"))
     }
 
     private fun findAndConnect() {
@@ -476,13 +437,11 @@ class MainActivity : Activity() {
                 current.text = fmt(a, " A")
                 voltage.text = fmt(v, " V")
                 power.text = fmt(a * v, " W")
-                recordSample(v, a, a * v)
                 bigState.text = "VI"
             }
             "dv" -> {
                 val v = num(0) ?: return
                 voltage.text = fmt(v, " V")
-                recordSample(v, latestCurrent, v * latestCurrent)
                 bigState.text = "VOLT"
             }
             "db" -> {
@@ -495,7 +454,6 @@ class MainActivity : Activity() {
                 current.text = fmt(a, " A")
                 voltage.text = fmt(v, " V")
                 power.text = fmt(w, " W")
-                recordSample(v, a, w)
                 capacity.text = fmt(mah, " mAh")
                 if (mwh != null) energy.text = fmt(mwh, " mWh")
                 if (tokens.size == 6) elapsed.text = tokens[5]
@@ -507,6 +465,30 @@ class MainActivity : Activity() {
                 voltage.text = fmt(x, " V")
             }
         }
+        if (prefix == "qc" || prefix == "db") {
+            val vNow = voltage.text.toString().substringBefore(" V").toDoubleOrNull()
+            val aNow = current.text.toString().substringBefore(" A").toDoubleOrNull()
+            val pNow = power.text.toString().substringBefore(" W").toDoubleOrNull()
+            if (vNow != null && aNow != null && pNow != null) recordSample(vNow, aNow, pNow)
+        }
+    }
+
+    private fun recordSample(v: Double, a: Double, w: Double) {
+        val sample = MeasurementSample(System.currentTimeMillis(), v, a, w)
+        latestSample = sample
+        if (!samplePaused) {
+            waveform.add(sample)
+            captured.addLast(sample)
+            while (captured.size > 10000) captured.removeFirst()
+        }
+        lastFaults = faultDetector.evaluate(sample)
+        featureStatus.text = if (lastFaults.isEmpty()) "Normal terhadap batas yang disetel • bukan diagnosis komponen" else "PERINGATAN: " + lastFaults.joinToString(" | ")
+    }
+
+    private fun showComparison() {
+        val b = baseline; val n = latestSample
+        if (b == null || n == null) { featureStatus.text = "Simpan baseline dan tunggu data pengukuran"; return }
+        featureStatus.text = "ΔV ${fmt(n.voltage - b.voltage, " V")} • ΔA ${fmt(n.current - b.current, " A")} • ΔW ${fmt(n.power - b.power, " W")}"
     }
 
     private fun requestMode(mode: String) {
@@ -731,6 +713,48 @@ class MainActivity : Activity() {
         }
     }
 
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK || data?.data == null) return
+        val uri = data.data!!
+        when (requestCode) {
+            PICK_SCHEMATIC -> {
+                try { contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) {}
+                schematicView.setImageURI(uri)
+                schematicView.clearPins()
+                featureStatus.text = "Skematik dimuat. Ketuk titik pada gambar untuk menambah penanda."
+            }
+            CREATE_CSV -> try {
+                contentResolver.openOutputStream(uri)?.bufferedWriter()?.use { it.write(ReportFormat.csv(captured.toList())) }
+                featureStatus.text = "CSV berhasil diekspor: ${captured.size} sampel"
+            } catch (e: Exception) { featureStatus.text = "Ekspor CSV gagal: ${e.message}" }
+            CREATE_PDF -> exportPdf(uri)
+        }
+    }
+
+    private fun exportPdf(uri: Uri) {
+        val doc = PdfDocument()
+        try {
+            val page = doc.startPage(PdfDocument.PageInfo.Builder(595, 842, 1).create())
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK; textSize = 12f }
+            var y = 42f
+            page.canvas.drawText("JTX A9 • LAPORAN PENGUKURAN", 36f, y, paint); y += 24f
+            page.canvas.drawText("Dibuat: ${ReportFormat.timestamp(System.currentTimeMillis())}", 36f, y, paint); y += 24f
+            page.canvas.drawText("Sampel tersimpan: ${captured.size}", 36f, y, paint); y += 24f
+            page.canvas.drawText("Waktu                         Volt (V)       Arus (A)       Daya (W)", 36f, y, paint); y += 18f
+            captured.takeLast(35).forEach { sample ->
+                if (y > 810f) return@forEach
+                page.canvas.drawText("${ReportFormat.timestamp(sample.timeMs)}    ${"%.3f".format(Locale.US, sample.voltage)}       ${"%.3f".format(Locale.US, sample.current)}       ${"%.3f".format(Locale.US, sample.power)}", 36f, y, paint); y += 17f
+            }
+            y = minOf(y + 16f, 825f)
+            page.canvas.drawText("Peringatan adalah indikator ambang, bukan diagnosis kerusakan komponen.", 36f, y, paint)
+            doc.finishPage(page)
+            contentResolver.openOutputStream(uri)?.use { doc.writeTo(it) }
+            featureStatus.text = "Laporan PDF berhasil dibuat"
+        } catch (e: Exception) { featureStatus.text = "PDF gagal dibuat: ${e.message}" }
+        finally { doc.close() }
+    }
+
     private fun writeSerial(command: String) {
         val p = port ?: throw IOException("USB belum terhubung")
         synchronized(writeLock) {
@@ -773,97 +797,5 @@ class MainActivity : Activity() {
         disconnect()
         try { unregisterReceiver(permissionReceiver) } catch (_: Exception) {}
         super.onDestroy()
-    }
-}
-
-
-private class GaugeView(context: android.content.Context) : View(context) {
-    private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF34465E.toInt(); style = Paint.Style.STROKE; strokeWidth = 13f
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val needlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF38BDF8.toInt(); strokeWidth = 4f; strokeCap = Paint.Cap.ROUND
-    }
-    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFE5E7EB.toInt(); textSize = 12f; textAlign = Paint.Align.CENTER
-    }
-    private var voltage = 0.0
-    private var current = 0.0
-    fun setReading(v: Double, a: Double) { voltage = v; current = a; invalidate() }
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val cx = width / 2f
-        val cy = height * .82f
-        val radius = minOf(width * .34f, height * .68f)
-        val rect = RectF(cx-radius, cy-radius, cx+radius, cy+radius)
-        canvas.drawArc(rect, 180f, 180f, false, arcPaint)
-        val fraction = (voltage / 30.0).coerceIn(0.0, 1.0)
-        val angle = Math.toRadians(180.0 + fraction * 180.0)
-        val x = cx + (radius * .82f * kotlin.math.cos(angle)).toFloat()
-        val y = cy + (radius * .82f * kotlin.math.sin(angle)).toFloat()
-        canvas.drawLine(cx, cy, x, y, needlePaint)
-        canvas.drawCircle(cx, cy, 6f, needlePaint)
-        canvas.drawText(String.format(Locale.US, "%.3f V  •  %.3f A", voltage, current), cx, height-8f, textPaint)
-        canvas.drawText("0", cx-radius, cy+18f, textPaint)
-        canvas.drawText("30 V", cx+radius, cy+18f, textPaint)
-    }
-}
-
-private class WaveformView(context: android.content.Context) : View(context) {
-    private val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF52647A.toInt(); strokeWidth = 1f; style = Paint.Style.STROKE
-    }
-    private val voltagePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF35D399.toInt(); strokeWidth = 2.5f; style = Paint.Style.STROKE
-    }
-    private val currentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFF08BC4.toInt(); strokeWidth = 2.5f; style = Paint.Style.STROKE
-    }
-    private val powerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFF60A5FA.toInt(); strokeWidth = 1.8f; style = Paint.Style.STROKE
-    }
-    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xFFCBD5E1.toInt(); textSize = 10f
-    }
-    private val points = ArrayList<Triple<Double,Double,Double>>()
-    fun setPoints(data: List<Triple<Double,Double,Double>>) { points.clear(); points.addAll(data); invalidate() }
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        canvas.drawColor(0xFF152235.toInt())
-        val left = 34f; val right = width - 34f; val top = 14f; val bottom = height - 22f
-        for (i in 0..4) {
-            val y = top + (bottom-top) * i / 4f
-            canvas.drawLine(left,y,right,y,gridPaint)
-        }
-        for (i in 0..5) {
-            val x = left + (right-left) * i / 5f
-            canvas.drawLine(x,top,x,bottom,gridPaint)
-        }
-        canvas.drawText("V", 8f, 13f, labelPaint)
-        canvas.drawText("A", width-22f, 13f, labelPaint)
-        if (points.size < 2) {
-            canvas.drawText("Menunggu data pengukuran…", left+8f, (top+bottom)/2f, labelPaint)
-            return
-        }
-        val vMax = maxOf(1.0, points.maxOf { it.first } * 1.15)
-        val aMax = maxOf(0.1, points.maxOf { it.second } * 1.15)
-        val wMax = maxOf(1.0, points.maxOf { it.third } * 1.15)
-        fun drawSeries(index: Int, max: Double, paint: Paint) {
-            val path = Path()
-            points.forEachIndexed { i, p ->
-                val value = when(index) { 0 -> p.first; 1 -> p.second; else -> p.third }
-                val x = left + (right-left) * i / (points.size-1).toFloat()
-                val y = bottom - ((value/max).coerceIn(0.0,1.0) * (bottom-top)).toFloat()
-                if (i == 0) path.moveTo(x,y) else path.lineTo(x,y)
-            }
-            canvas.drawPath(path,paint)
-        }
-        drawSeries(0,vMax,voltagePaint)
-        drawSeries(1,aMax,currentPaint)
-        drawSeries(2,wMax,powerPaint)
-        canvas.drawText(String.format(Locale.US,"V max %.2f",vMax), left, height-5f, voltagePaint)
-        canvas.drawText(String.format(Locale.US,"A max %.2f",aMax), left+90f, height-5f, currentPaint)
-        canvas.drawText(String.format(Locale.US,"W max %.2f",wMax), left+180f, height-5f, powerPaint)
     }
 }
