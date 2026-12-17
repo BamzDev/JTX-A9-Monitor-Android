@@ -35,3 +35,16 @@ Open this folder in Android Studio, allow Gradle to sync, then Build > Build APK
 4. Extract the artifact ZIP on the phone and install `app-debug.apk`. Android may ask permission to install apps from the browser/file manager.
 
 This cloud build requires a GitHub account and internet access. The APK is a debug build, not a Play Store release.
+
+
+## Control prototype update
+
+This revision adds Android TX controls based on the supplied VirtualMultimeter desktop serial implementation:
+- Mode commands `setC`, `setB`, `setV`, `setD` with up to 3 attempts, 1 second apart, and confirmation from the matching telemetry prefix (`qc`, `db`, `dv`, `zd`).
+- Firmware version request `G_VER` with a response timeout.
+- Device settings read `GETP ALL`, collecting `PARAMS_BEGIN`, `P,...`, and `PARAMS_END`.
+- Single setting write `SETP <id> <value>` with `SETP OK <id>` / `SETP ERR` confirmation.
+- Persist settings `SAVEP` with `SAVEP OK` confirmation.
+- RX/TX status text for basic troubleshooting.
+
+Important: settings IDs and allowed values must be taken from the actual device's `GETP ALL` response. Do not experiment with arbitrary SETP values. Firmware update/YMODEM is intentionally not included in this Android revision. The existing telemetry parser and USB VID/PID are retained.
